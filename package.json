@@ -1,0 +1,23 @@
+{
+  "name": "banking-backend",
+  "version": "1.0.0",
+  "description": "responsible for managing users, bank accounts, balances, transactions, and financial operations",
+  "main": "index.js",
+  "scripts": {
+    "build": "tsc",
+    "lint": "eslint src",
+    "test": "vitest run",
+    "serve": "firebase emulators:start --only functions",
+    "deploy": "firebase deploy --only functions"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Pvasquezl/banking-backend.git"
+  },
+  "keywords": [],
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/Pvasquezl/banking-backend/issues"
+  },
+  "homepage": "https://github.com/Pvasquezl/banking-backend#readme"
+}
