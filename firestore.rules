@@ -1,0 +1,11 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Devices, primary settings and installation ownership follow the Devices
+    // spec. All client access is denied; authenticated callables use Admin SDK.
+    // No client write permissions or public device documents are granted.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -4,10 +4,11 @@
   "description": "responsible for managing users, bank accounts, balances, transactions, and financial operations",
   "main": "index.js",
   "scripts": {
-    "build": "tsc",
-    "lint": "eslint src",
-    "test": "vitest run",
-    "serve": "firebase emulators:start --only functions",
+    "build": "npm --prefix functions run build",
+    "lint": "npm --prefix functions run lint",
+    "test": "npm --prefix functions test",
+    "test:integration": "npm run build && firebase emulators:exec --project demo-banking-devices --only firestore,auth,functions \"npm --prefix functions run test:emulator\"",
+    "serve": "npm --prefix functions run serve",
     "deploy": "firebase deploy --only functions"
   },
   "repository": {

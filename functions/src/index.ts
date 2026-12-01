@@ -20,3 +20,9 @@ export const healthCheck = onRequest((_request, response) => {
     timestamp: new Date().toISOString(),
   });
 });
+
+export {
+  registerOrCheckDevice,
+  setPrimaryDevice,
+  unregisterDevice,
+} from "./modules/devices";
