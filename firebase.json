@@ -1,3 +1,4 @@
+
 {
   "functions": [
     {
@@ -16,5 +17,22 @@
         "npm --prefix \"$RESOURCE_DIR\" run build"
       ]
     }
-  ]
+  ],
+  "hosting": {
+    "public": "public",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "rewrites": [
+      {
+        "source": "/api/healthcheck",
+        "function": {
+          "functionId": "healthCheck",
+          "region": "us-central1"
+        }
+      }
+    ]
+  }
 }
