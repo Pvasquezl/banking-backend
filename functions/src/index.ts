@@ -16,7 +16,7 @@ setGlobalOptions({maxInstances: 10});
 export const healthCheck = onRequest((_request, response) => {
   response.status(200).json({
     success: true,
-    message: "Backend funcionando correctamente",
+    message: "Backend funcionando correctamente si",
     timestamp: new Date().toISOString(),
   });
 });
