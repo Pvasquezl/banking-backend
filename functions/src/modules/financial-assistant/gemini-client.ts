@@ -9,9 +9,13 @@ import {logger} from "firebase-functions";
 import {HttpsError} from "firebase-functions/v2/https";
 import {z} from "zod";
 import {assistantMessageSchema} from "./schemas/assistant-schemas";
-import {AssistantClient} from "./types/assistant-types";
+import {getAccountsDeclaration} from "./tools/get-accounts";
+import {
+  AssistantClient,
+  AssistantGeneration,
+  GenerationOptions,
+} from "./types/assistant-types";
 
-const PROVIDER_TIMEOUT_MS = 20000;
 const NETWORK_CODES = new Set([
   "ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EPIPE",
   "UND_ERR_SOCKET",
@@ -46,6 +50,12 @@ const providerResponseSchema = z.object({
         text: z.string().optional(),
         thought: z.boolean().optional(),
         thoughtSignature: z.string().optional(),
+        partMetadata: z.unknown().optional(),
+        functionCall: z.object({
+          name: z.string().optional(),
+          id: z.string().optional(),
+          args: z.record(z.string(), z.unknown()).optional(),
+        }).strict().optional(),
       }).strict()).min(1),
     }),
   })).length(1),
@@ -85,16 +95,12 @@ function errorCode(error: unknown, timedOut: boolean): AssistantErrorCode {
 }
 
 /**
- * Rejects blocked, incomplete, non-text and oversized model output.
- * @param {unknown} response SDK response.
+ * Extracts visible text only after the complete provider response is checked.
+ * @param {Content} content Original validated candidate content.
  * @return {string} Validated visible text, without thoughts or signatures.
  */
-function responseText(response: unknown): string {
-  const parsed = providerResponseSchema.safeParse(response);
-  if (!parsed.success || parsed.data.promptFeedback?.blockReason) {
-    throw new Error("Invalid assistant response.");
-  }
-  const text = parsed.data.candidates[0].content.parts
+function responseText(content: Content): string {
+  const text = (content.parts ?? [])
     .filter((part) => !part.thought)
     .map((part) => part.text ?? "")
     .join("");
@@ -103,7 +109,7 @@ function responseText(response: unknown): string {
   return message.data;
 }
 
-/** A single bounded SDK generation, with no conversation state. */
+/** Stateless SDK adapter with request-owned orchestration and cancellation. */
 export class GeminiClient implements AssistantClient {
   /**
    * @param {object} models Injectable SDK operation.
@@ -118,15 +124,16 @@ export class GeminiClient implements AssistantClient {
    * Keeps cancellation active until the entire SDK response has been read.
    * @param {string} systemInstruction Server-owned prompt.
    * @param {Content[]} contents Request-local conversation.
-   * @return {Promise<string>} Validated visible response.
+   * @param {GenerationOptions} options Request-owned cancellation and mode.
+   * @return {Promise<AssistantGeneration>} Original turn and validated output.
    */
   async generate(
     systemInstruction: string,
     contents: Content[],
-  ): Promise<string> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), PROVIDER_TIMEOUT_MS);
+    options: GenerationOptions,
+  ): Promise<AssistantGeneration> {
     try {
+      options.signal.throwIfAborted();
       const response = await this.models.generateContent({
         model: this.model,
         contents,
@@ -140,24 +147,39 @@ export class GeminiClient implements AssistantClient {
             includeThoughts: false,
           },
           automaticContinuation: false,
+          automaticFunctionCalling: {disable: true},
+          tools: [{functionDeclarations: [getAccountsDeclaration]}],
+          toolConfig: {functionCallingConfig: {mode: options.mode}},
           store: false,
           httpOptions: {
-            timeout: PROVIDER_TIMEOUT_MS,
+            timeout: options.timeoutMs,
             retryOptions: {attempts: 1},
           },
-          abortSignal: controller.signal,
+          abortSignal: options.signal,
         },
       });
-      if (controller.signal.aborted) {
-        throw new Error("Assistant deadline exceeded.");
+      options.signal.throwIfAborted();
+      const parsed = providerResponseSchema.safeParse(response);
+      const content = response.candidates?.[0].content;
+      if (!parsed.success || parsed.data.promptFeedback?.blockReason ||
+        !content?.parts) {
+        throw new Error("Invalid assistant response.");
       }
-      return responseText(response);
+      const functionCalls = content.parts.flatMap((part) =>
+        part.functionCall ? [part.functionCall] : [],
+      );
+      if (functionCalls.length && content.role !== "model") {
+        throw new Error("Invalid assistant response.");
+      }
+      return {
+        content,
+        functionCalls,
+        message: functionCalls.length ? undefined : responseText(content),
+      };
     } catch (error: unknown) {
-      const code = errorCode(error, controller.signal.aborted);
+      const code = errorCode(error, options.signal.aborted);
       logger.error("Financial assistant generation failed.", {code});
       throw new HttpsError(code, ERROR_MESSAGES[code]);
-    } finally {
-      clearTimeout(timer);
     }
   }
 }

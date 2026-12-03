@@ -28,12 +28,14 @@ With the Firebase CLI available, run `npm --prefix functions run serve` to test
 locally and use the `healthCheck` URL printed by the Functions emulator.
 This starts Functions, Auth and Firestore against the demo project.
 
-## Financial assistant (stage 1)
+## Financial assistant (stage 2 backend)
 
 `financialAssistant` is an authenticated v2 callable in `us-central1`. It offers
-general financial education in Spanish or English. It cannot access accounts,
-balances, movements, beneficiaries or banking operations, and cannot execute
-transfers. It neither reads nor writes Firestore. No Flutter changes are included.
+general financial education in Spanish or English and reads the authenticated
+user's active accounts and balances through manual `getAccounts` function calling.
+It cannot access movements, spending, beneficiaries or banking operations, and
+cannot execute transfers. It never writes Firestore. No Flutter changes,
+feature flags, version negotiation or additional endpoints are included.
 
 The exact request is:
 
@@ -69,7 +71,7 @@ provider's `model` role. Every request builds a fresh context. A reused SDK clie
 has no conversation state; there are no shared chats, conversation IDs, message
 caches or persisted conversations.
 
-The exact successful response is:
+An educational successful response remains:
 
 ```json
 {
@@ -79,13 +81,115 @@ The exact successful response is:
 }
 ```
 
-The trimmed response must contain 1-4000 characters. Components are always empty.
+The trimmed response must contain 1-4000 characters. Components contain zero or
+one strictly validated `balance_summary` or `account_list`.
 Blocked, empty, non-text, incomplete, token-limited or oversized responses are
 errors, never partial successes. Internal thoughts, signatures and raw SDK
 responses are not returned. The server owns the system instruction and language
 selection; it prohibits invented user finances, claims of completed operations,
 requests for credentials or full card numbers, certified-advisor claims and
-guaranteed returns.
+guaranteed returns. History cannot supply current balances or authorization.
+
+### Internal tool and verified components
+
+The only declaration is `getAccounts`. Its strict arguments are:
+
+```json
+{
+  "name": "getAccounts",
+  "parametersJsonSchema": {
+    "type": "object",
+    "properties": {
+      "accountType": {"type": "string", "enum": ["monetary", "savings", "card"]},
+      "currency": {"type": "string", "enum": ["GTQ", "USD"]},
+      "presentation": {
+        "type": "string",
+        "enum": ["balance_summary", "account_list"]
+      }
+    },
+    "required": ["presentation"],
+    "additionalProperties": false
+  }
+}
+```
+
+`presentation` is internal and mandatory, not a new public request field.
+Missing arguments, `{}`, unknown tools, UID, account IDs, paths and extra fields
+are rejected before reading. Presentation alone selects the component:
+`balance_summary` for balances/totals and `account_list` for listing/identifying.
+It does not alter the query; the optional type/currency filters do.
+
+The repository reads only `users/{authenticatedUid}/accounts`, with
+`status == active` and optional equality filters applied before `limit(51)`.
+It explicitly selects status for validation and the six projection fields below.
+51 matches produce `resource-exhausted`, not a partial result. No new collections,
+rules or indexes are needed under default single-field equality indexes.
+Production index exemptions have not been remotely verified.
+
+Accounts require a trimmed nonempty name of at most 100 characters, an approved
+type/currency, exactly four asterisks and four ASCII digits, an explicit boolean
+`isPrimary`, and a finite nonnegative balance exactly representable in safe cents.
+Missing fields are errors, never defaults. The local Flutter Home model confirms
+`name` and `isPrimary`; its permissive missing-boolean default is not used here.
+`isPrimary` describes an account, not a device. Card balances do not imply debt,
+credit limits or available credit.
+
+Calculations reuse the existing monetary helpers without changing Transfers.
+Cent sums and conversion back to currency units must preserve every cent.
+Totals are separated by currency and cover exactly the filtered accounts.
+The internal function result includes the applied filters for Gemini; the public
+response does not add filters or other fields.
+
+Example filtered balance summary:
+
+```json
+{
+  "success": true,
+  "message": "El total de las cuentas de ahorro consultadas es Q150.25.",
+  "components": [{
+    "type": "balance_summary",
+    "data": {
+      "totals": [{"currency": "GTQ", "totalBalance": 150.25}],
+      "accounts": [{
+        "name": "Ahorro",
+        "accountType": "savings",
+        "accountNumberMasked": "****1234",
+        "currency": "GTQ",
+        "balance": 150.25,
+        "isPrimary": true
+      }]
+    }
+  }]
+}
+```
+
+Example unfiltered account list:
+
+```json
+{
+  "success": true,
+  "message": "Estas son tus cuentas activas.",
+  "components": [{
+    "type": "account_list",
+    "data": {
+      "accounts": [{
+        "name": "Monetaria",
+        "accountType": "monetary",
+        "accountNumberMasked": "****5678",
+        "currency": "USD",
+        "balance": 20,
+        "isPrimary": false
+      }]
+    }
+  }]
+}
+```
+
+Examples use fictitious data. Backend projections, not Gemini-generated numbers,
+build the components in deterministic order. Empty reads retain the selected
+component with `accounts: []` and, for summaries, `totals: []`; after validating
+the final model response the backend supplies a localized no-matches notice.
+No currencies or zero totals are invented for absent accounts.
 
 ### Provider and configuration
 
@@ -99,14 +203,34 @@ There is no fallback to another model or API.
 One candidate, `maxOutputTokens: 1024`, `thinkingLevel: LOW`,
 `includeThoughts: false`, `automaticContinuation: false`, `store: false`,
 and `retryOptions: {attempts: 1}` are explicitly configured.
-`temperature`, `topP` and `topK` are not set. No tools or streaming are enabled.
-Provider HTTP timeout and total cancellation deadline are 20 seconds; the
-callable timeout is 30 seconds. Cancellation remains active while the SDK reads
-the body, and the application timer is always cleared. Cancellation cannot
-guarantee the provider stops processing or billing.
+`automaticFunctionCalling: {disable: true}` is explicit. `temperature`, `topP`
+and `topK` are not set; no streaming is enabled.
+
+The backend permits at most two generations and one tool execution. The first
+uses `AUTO`; the second uses `NONE`, rejecting any new call without execution.
+Multiple calls are rejected before reading any account. The original
+`candidate.content` is appended intact before a user-role FunctionResponse,
+preserving part order, signatures, metadata and the original call ID.
+Thoughts/signatures never enter the public response or Flutter history.
+
+A request-local monotonic deadline of 40 seconds covers both generations,
+Firestore waiting and response construction. Each HTTP timeout uses the remaining
+budget and the same application cancellation signal. The callable timeout is
+50 seconds; Flutter must subsequently use 60 seconds. Cancellation remains active
+while the SDK reads the body, and timers/listeners are released on completion.
+There are no application retries, automatic SDK tool calls or continuations.
+
+**Firestore limitation:** `Query.get()` has no public cancellation signal and
+may retry internally. At the logical deadline the application stops waiting,
+aborts Gemini, ignores late read values/rejections and does not start another
+generation or deliver late components. It does not guarantee physical RPC
+cancellation and does not change shared Firestore settings or use private APIs.
+Cancellation also cannot guarantee the provider stops processing or billing.
 
 The installed SDK types and simulated transport tests verify v1 serialization
-and single-request behavior, not live model/key availability. See the official
+and bounded manual cycles, not live Function Calling acceptance. Stage 1 was
+reported as successfully tested against Gemini; a real stage 2 Function Calling
+test is still pending separate authorization. See the official
 [SDK](https://googleapis.github.io/js-genai/release_docs/index.html),
 [versioned source](https://github.com/googleapis/js-genai/tree/v3.7.0), and
 [model documentation](https://aistudio.google.com/docs/models/gemini-3.8-flash).
@@ -145,23 +269,26 @@ These are instructions, not automatically executed actions.
 | --- | --- |
 | `unauthenticated` | Firebase Authentication is missing |
 | `invalid-argument` | Request shape, fields or limits are invalid |
-| `resource-exhausted` | Provider quota / HTTP 429 |
+| `resource-exhausted` | Provider quota / HTTP 429 or more than 50 matched accounts |
 | `unavailable` | Temporary provider or network failure |
 | `deadline-exceeded` | Provider/local timeout |
-| `internal` | Invalid configuration, blocked/incomplete/invalid output, unexpected failure |
+| `internal` | Invalid configuration/account data/tool call, blocked/incomplete output, unexpected failure |
 
 Errors are sanitized `HttpsError`s, not `{success: false}` responses. Logs contain
 only fixed event names and safe error categories, never UID, chat text, history,
-responses, credentials or original SDK errors. The shared callable helper gains
-only an optional third `CallableOptions<unknown>` argument; existing auth,
-validation, error mapping and other callables' configuration remain unchanged.
+responses, account data, credentials or original SDK errors. The shared callable
+helper already supports its optional third options argument and is unchanged in
+stage 2, as are other modules, region and global `maxInstances`.
 
 Run `npm run build`, `npm run lint`, `npm test`, `npm run test:integration`
 (JDK 21, demo project), and `git diff --check` from the root. Assistant unit and
 in-process integration tests inject clients or intercept the real SDK's fetch
 transport; all Gemini network access is blocked. They cover limits, malformed
 requests, options, retryable failures, continuation, response-body timeouts,
-thought exclusion and concurrent isolation. Existing emulator regressions still
+thought exclusion, signed function turns, filtered totals, invalid arguments,
+late read rejection handling and concurrent isolation. Emulator tests exercise
+the actual owner-scoped repository with fictitious accounts. Existing regressions
+still
 exercise Devices, Beneficiaries and Transfers. There is no production mock mode.
 
 This is a private prototype for fictitious data only. App Check, persistent
@@ -169,14 +296,20 @@ per-user quotas/rate limiting and abuse controls are pending before public
 exposure. Authentication, request limits and `maxInstances` are not rate limits.
 Budget alerts are not hard spending caps. `store: false` is not a guarantee of
 zero provider retention; review terms and privacy before real data is considered.
-Prompts and mocks cannot guarantee factual accuracy, language compliance or
-resistance to prompt injection. A later authorized live test is still needed.
+Financial components have backend-verified provenance and arithmetic. The model's
+free text is not an authoritative balance source and may still contain mistakes;
+prompts and mocks cannot guarantee factual accuracy, language compliance or
+resistance to prompt injection. History and account names remain untrusted.
+Gemini must distinguish filtered subtotals from global totals and must not compare
+currencies as equivalent. A later authorized live Function Calling test is needed.
 
-**Flutter synchronization pending:** update its specification, validators,
-history builder and boundary tests from 2000 to **4000** characters per history
-entry, applying trim before limits and the 12000-character total. Keep the
-1000-character current-message and 12-entry limits. No Flutter repository
-was modified.
+**Flutter synchronization and activation pending:** earlier clients reject
+nonempty components. Do not deploy this backend until the updated client is ready.
+Flutter must accept the strict union above, render native verified components,
+keep educational `[]` responses, and use a 60-second timeout. Keep text-only
+history, request limits (including 4000 per historical text), and per-session
+isolation/late-response guards. No Flutter files were modified, and no deployment
+or real Gemini call was performed for this implementation.
 
 ## Devices
 

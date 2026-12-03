@@ -1,4 +1,5 @@
 import {z} from "zod";
+import {financialComponentSchema} from "./account-schemas";
 
 export const assistantMessageSchema = z.string().trim().min(1).max(4000);
 
@@ -19,5 +20,5 @@ export const assistantRequestSchema = z.object({
 export const assistantResponseSchema = z.object({
   success: z.literal(true),
   message: assistantMessageSchema,
-  components: z.tuple([]),
+  components: z.array(financialComponentSchema).max(1),
 }).strict();

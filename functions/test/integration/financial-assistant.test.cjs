@@ -48,9 +48,10 @@ function transport(t, respond) {
 function callable() {
   const service = new AssistantService(
     createGeminiClient("fake-test-key", "gemini-3.8-flash"),
+    {listActive: async () => assert.fail("Educational requests must not read accounts")},
   );
   return authenticatedCallable(
-    assistantRequestSchema, (_uid, input) => service.reply(input),
+    assistantRequestSchema, (uid, input) => service.reply(uid, input),
   );
 }
 
@@ -105,8 +106,12 @@ test("real SDK serializes the approved v1 configuration and exact contract", asy
     {role: "user", parts: [{text: "Current message"}]},
   ]);
   assert.doesNotMatch(JSON.stringify(body), /private-user|fake-test-key/);
-  assert.equal(body.tools, undefined);
-  assert.equal(body.toolConfig, undefined);
+  assert.equal(body.tools.length, 1);
+  const declaration = body.tools[0].functionDeclarations[0];
+  assert.equal(declaration.name, "getAccounts");
+  assert.deepEqual(declaration.parametersJsonSchema.required, ["presentation"]);
+  assert.equal(declaration.parametersJsonSchema.additionalProperties, false);
+  assert.deepEqual(body.toolConfig, {functionCallingConfig: {mode: "AUTO"}});
   assert.equal(options.signal.aborted, false);
 });
 
@@ -191,7 +196,7 @@ test("deadline remains active while the real SDK reads the response body", async
   }), safeError("deadline-exceeded"));
   await new Promise(setImmediate);
   assert.equal(calls.length, 1);
-  t.mock.timers.tick(19999);
+  t.mock.timers.tick(39999);
   assert.equal(calls[0].options.signal.aborted, false);
   t.mock.timers.tick(1);
   await result;
@@ -249,7 +254,7 @@ test("exported callable binds its secret exclusively and reads it only after val
   assert.equal(readSecret.mock.callCount(), 0);
   assert.equal(readModel.mock.callCount(), 0);
   assert.deepEqual(fn.__endpoint.region, ["us-central1"]);
-  assert.equal(fn.__endpoint.timeoutSeconds, 30);
+  assert.equal(fn.__endpoint.timeoutSeconds, 50);
   assert.equal(fn.__endpoint.maxInstances, 10);
   assert.deepEqual(fn.__endpoint.secretEnvironmentVariables, [
     {key: "GEMINI_API_KEY"},
@@ -273,5 +278,197 @@ test("exported callable binds its secret exclusively and reads it only after val
   }
   assert.equal(readSecret.mock.callCount(), 1);
   assert.equal(readModel.mock.callCount(), 1);
+  assert.equal(calls.length, 2);
+});
+
+const record = (overrides = {}) => ({
+  status: "active", name: "Savings", accountType: "savings",
+  currency: "GTQ", balance: 0.1, accountNumberMasked: "****1234",
+  isPrimary: true, ...overrides,
+});
+function functionResponse(args = {presentation: "balance_summary"}, overrides = {}) {
+  return {
+    candidates: [{
+      finishReason: "STOP",
+      content: {role: "model", parts: [{
+        functionCall: {name: "getAccounts", args, id: "opaque-call", ...overrides},
+        thoughtSignature: "opaque-signature",
+      }]},
+    }],
+  };
+}
+function accountsCallable(reader) {
+  const service = new AssistantService(
+    createGeminiClient("fake-test-key", "gemini-3.8-flash"), reader,
+  );
+  return authenticatedCallable(
+    assistantRequestSchema, (uid, input) => service.reply(uid, input),
+  );
+}
+
+test("real SDK preserves the complete signed turn and executes exactly one manual tool", async (t) => {
+  const log = t.mock.method(logger, "error", () => {});
+  const first = functionResponse({
+    presentation: "balance_summary", currency: "GTQ", accountType: "savings",
+  });
+  first.candidates[0].content.parts.unshift(
+    {text: "sensitive-thought", thought: true, thoughtSignature: "opaque-thought", partMetadata: {probe: "preserve"}},
+    {text: "Internal prelude", thoughtSignature: "opaque-text"},
+  );
+  const calls = transport(t, () => {
+    if (calls.length === 1) return jsonResponse(first);
+    const final = providerResponse("The verified filtered total is in the component.");
+    final.candidates[0].content.parts.unshift(
+      {text: "sensitive-final-thought", thought: true, thoughtSignature: "opaque-final"},
+    );
+    return jsonResponse(final);
+  });
+  const read = t.mock.fn(async () => [
+    record({accountNumber: "0123451234", uid: "private-owner", card: {secret: "sensitive-card"}}),
+    record({balance: 0.2, isPrimary: false}),
+  ]);
+  const result = await accountsCallable({listActive: read}).run({
+    auth: {uid: "private-user"}, data: data(),
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(read.mock.callCount(), 1);
+  assert.deepEqual(read.mock.calls[0].arguments.slice(0, 2),
+    ["private-user", {accountType: "savings", currency: "GTQ"}]);
+  const second = calls[1].body;
+  assert.deepEqual(second.contents.at(-2), first.candidates[0].content);
+  const response = second.contents.at(-1).parts[0].functionResponse;
+  assert.equal(response.id, "opaque-call");
+  assert.equal(response.name, "getAccounts");
+  assert.deepEqual(response.response.output.filters, {currency: "GTQ", accountType: "savings"});
+  assert.deepEqual(response.response.output.totals, [{currency: "GTQ", totalBalance: 0.3}]);
+  assert.equal(second.toolConfig.functionCallingConfig.mode, "NONE");
+  assert.deepEqual(second.tools, calls[0].body.tools);
+  // The SDK wraps the shared application signal separately for each HTTP call.
+  assert.equal(calls[0].options.signal.aborted, false);
+  assert.equal(calls[1].options.signal.aborted, false);
+  assert.equal(result.components[0].type, "balance_summary");
+  assert.deepEqual(result.components[0].data.totals, [{currency: "GTQ", totalBalance: 0.3}]);
+  assert.doesNotMatch(JSON.stringify([second, result, log.mock.calls]),
+    /0123451234|sensitive-card|private-owner|private-user/);
+  assert.doesNotMatch(JSON.stringify(result), /opaque-|sensitive|Internal prelude/);
+});
+
+test("real SDK invalid or multiple calls cannot trigger reads or additional generations", async (t) => {
+  t.mock.method(logger, "error", () => {});
+  const multiple = functionResponse();
+  multiple.candidates[0].content.parts.push(...functionResponse().candidates[0].content.parts);
+  for (const first of [
+    functionResponse({}, {args: undefined}),
+    functionResponse({}),
+    functionResponse({presentation: "other"}),
+    functionResponse({presentation: "account_list", accountId: "arbitrary"}),
+    functionResponse({presentation: "balance_summary", uid: "private-other"}),
+    functionResponse({presentation: "account_list", path: "users/other/accounts"}),
+    functionResponse({presentation: "account_list"}, {name: "createTransfer"}),
+    multiple,
+  ]) {
+    const calls = transport(t, () => jsonResponse(first));
+    const read = t.mock.fn(async () => []);
+    await assert.rejects(accountsCallable({listActive: read}).run({
+      auth: {uid: "private-user"}, data: data(),
+    }), safeError("internal"));
+    assert.equal(calls.length, 1);
+    assert.equal(read.mock.callCount(), 0);
+  }
+});
+
+test("second-generation retryable errors, truncation and calls never cause retries or partial success", async (t) => {
+  const log = t.mock.method(logger, "error", () => {});
+  for (const [final, status, code] of [
+    [{error: {message: "sensitive-error", code: 429}}, 429, "resource-exhausted"],
+    [{error: {message: "sensitive-error", code: 503}}, 503, "unavailable"],
+    [providerResponse("sensitive-partial", "MAX_TOKENS"), 200, "internal"],
+    [providerResponse("sensitive-continuation", "CONTINUATION"), 200, "internal"],
+    [functionResponse(), 200, "internal"],
+  ]) {
+    const calls = transport(t, () => jsonResponse(
+      calls.length === 1 ? functionResponse() : final,
+      calls.length === 1 ? 200 : status,
+    ));
+    const read = t.mock.fn(async () => [record()]);
+    await assert.rejects(accountsCallable({listActive: read}).run({
+      auth: {uid: "private-user"}, data: data(),
+    }), safeError(code));
+    assert.equal(calls.length, 2);
+    assert.equal(read.mock.callCount(), 1);
+  }
+  assert.doesNotMatch(JSON.stringify(log.mock.calls), /sensitive|private-user|Savings|0\.1/);
+});
+
+test("signed tool cycles remain isolated for concurrent users on one SDK client", async (t) => {
+  const pendingReads = new Map();
+  const calls = transport(t, ({body}) => {
+    const query = body.contents[0].parts[0].text;
+    const output = body.contents.at(-1).parts[0].functionResponse;
+    if (!output) return jsonResponse(functionResponse({presentation: "account_list"}));
+    return jsonResponse(providerResponse(`Answer ${query}`));
+  });
+  const read = t.mock.fn((uid) => new Promise(resolve => pendingReads.set(uid, resolve)));
+  const fn = accountsCallable({listActive: read});
+  const a = fn.run({auth: {uid: "private-user-a"}, data: data({message: "A"})});
+  const b = fn.run({auth: {uid: "private-user-b"}, data: data({message: "B"})});
+  await new Promise(setImmediate);
+  pendingReads.get("private-user-b")([record({name: "Account B", balance: 0.2})]);
+  pendingReads.get("private-user-a")([record({name: "Account A", balance: 0.1})]);
+  const results = await Promise.all([a, b]);
+  assert.equal(calls.length, 4);
+  assert.equal(read.mock.callCount(), 2);
+  assert.equal(results[0].components[0].data.accounts[0].name, "Account A");
+  assert.equal(results[1].components[0].data.accounts[0].name, "Account B");
+  for (const query of ["A", "B"]) {
+    const cycle = calls.filter(({body}) => body.contents[0].parts[0].text === query);
+    assert.equal(cycle.length, 2);
+    assert.doesNotMatch(JSON.stringify(cycle[1].body),
+      new RegExp(query === "A" ? "Account B" : "Account A"));
+  }
+  assert.notEqual(calls[0].options.signal, calls[1].options.signal);
+});
+
+test("SDK orchestration stops waiting for Firestore and never sends late function results", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const calls = transport(t, () => jsonResponse(functionResponse()));
+  let resolveRead;
+  const read = t.mock.fn(() => new Promise(resolve => { resolveRead = resolve; }));
+  const pending = assert.rejects(accountsCallable({listActive: read}).run({
+    auth: {uid: "private-user"}, data: data(),
+  }), safeError("deadline-exceeded"));
+  await new Promise(setImmediate);
+  assert.equal(calls.length, 1);
+  assert.equal(read.mock.callCount(), 1);
+  t.mock.timers.tick(40000);
+  await pending;
+  resolveRead([record({name: "sensitive-late-account"})]);
+  await new Promise(setImmediate);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].options.signal.aborted, true);
+});
+
+test("the shared deadline cancels the second SDK response body without a third request", async (t) => {
+  t.mock.method(logger, "error", () => {});
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const calls = transport(t, ({options}) => {
+    if (calls.length === 1) return jsonResponse(functionResponse());
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"candidates":'));
+        options.signal.addEventListener("abort", () => {
+          controller.error(new DOMException("sensitive-abort", "AbortError"));
+        }, {once: true});
+      },
+    }), {headers: {"content-type": "application/json"}});
+  });
+  const pending = assert.rejects(accountsCallable({
+    listActive: async () => [record()],
+  }).run({auth: {uid: "private-user"}, data: data()}), safeError("deadline-exceeded"));
+  await new Promise(setImmediate);
+  assert.equal(calls.length, 2);
+  t.mock.timers.tick(40000);
+  await pending;
+  assert.equal(calls[1].options.signal.aborted, true);
   assert.equal(calls.length, 2);
 });
