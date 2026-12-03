@@ -1,31 +1,15 @@
 import {
   FieldValue,
   Firestore,
-  Query,
 } from "firebase-admin/firestore";
+import {
+  accountNumberQuery,
+  readAccountMatch,
+} from "../../../shared/account-lookup";
 import {
   AccountRecord,
   BeneficiaryTransactionState,
 } from "../types/beneficiary-types";
-
-/**
- * Extracts an owner only from the required users/{uid}/accounts/{id} path.
- * @param {string} path Firestore document path.
- * @return {string | null} Owner UID for an expected path.
- */
-function getAccountOwnerUid(path: string): string | null {
-  const segments = path.split("/");
-  if (
-    segments.length !== 4 ||
-    segments[0] !== "users" ||
-    segments[2] !== "accounts" ||
-    !segments[1] ||
-    !segments[3]
-  ) {
-    return null;
-  }
-  return segments[1];
-}
 
 /** Owns account lookups and beneficiary persistence in Firestore. */
 export class BeneficiaryRepository {
@@ -38,11 +22,11 @@ export class BeneficiaryRepository {
    * @return {Promise} Matching account records.
    */
   async findAccountsByNumber(accountNumber: string): Promise<AccountRecord[]> {
-    const snapshot = await this.accountQuery(accountNumber).get();
-    return snapshot.docs.map((document) => ({
-      ownerUid: getAccountOwnerUid(document.ref.path),
-      data: document.data(),
-    }));
+    const snapshot = await accountNumberQuery(this.db, accountNumber).get();
+    return snapshot.docs.map((document) => {
+      const {ownerUid, data} = readAccountMatch(document);
+      return {ownerUid, data};
+    });
   }
 
   /**
@@ -63,12 +47,12 @@ export class BeneficiaryRepository {
 
     return this.db.runTransaction(async (transaction) => {
       const accountSnapshot = await transaction.get(
-        this.accountQuery(accountNumber),
+        accountNumberQuery(this.db, accountNumber),
       );
-      const accounts = accountSnapshot.docs.map((document) => ({
-        ownerUid: getAccountOwnerUid(document.ref.path),
-        data: document.data(),
-      }));
+      const accounts = accountSnapshot.docs.map((document) => {
+        const {ownerUid, data} = readAccountMatch(document);
+        return {ownerUid, data};
+      });
       const account = accounts.length === 1 ? accounts[0] : undefined;
       let profile: unknown | null = null;
       let beneficiary: unknown | null = null;
@@ -100,16 +84,5 @@ export class BeneficiaryRepository {
         },
       });
     });
-  }
-
-  /**
-   * Builds the exact, bounded account-number lookup.
-   * @param {string} accountNumber Exact account number.
-   * @return {Query} Collection-group query.
-   */
-  private accountQuery(accountNumber: string): Query {
-    return this.db.collectionGroup("accounts")
-      .where("accountNumber", "==", accountNumber)
-      .limit(2);
   }
 }

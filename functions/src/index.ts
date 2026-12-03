@@ -27,3 +27,4 @@ export {
   unregisterDevice,
 } from "./modules/devices";
 export {addBeneficiary} from "./modules/beneficiaries";
+export {createTransfer} from "./modules/transfers";

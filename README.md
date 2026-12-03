@@ -87,6 +87,213 @@ mutation responses are returned only after transaction commit. UUIDs are logical
 installation identifiers, not cryptographic device identity. App Check
 enforcement is not enabled by this implementation.
 
+## Transfers
+
+`createTransfer` is an authenticated v2 callable for simulated GTQ funds.
+Only this request shape is accepted:
+
+```json
+{
+  "sourceAccountId": "account_001",
+  "destinationAccountNumber": "1000000002",
+  "amount": 500,
+  "description": "Pago personal",
+  "requestId": "550e8400-e29b-41d4-a716-446655440000"
+}
+```
+
+The source ID must be a valid Firestore document ID without path separators.
+The destination is exactly ten ASCII digits, with surrounding whitespace
+trimmed. Description is trimmed and must contain 1-150 characters. Amount must
+be a finite, positive GTQ number with at most two decimal places and safely
+representable integer cents. No rounding of invalid input is performed.
+
+The response contains no balances or recipient identifiers:
+
+```json
+{
+  "success": true,
+  "transferId": "ca335006-d77b-4bb7-ac4a-613b727ff575",
+  "amount": 500,
+  "currency": "GTQ",
+  "status": "completed"
+}
+```
+
+`transferId` is a server-generated UUID, not the client `requestId`. Both
+accounts must be active, use GTQ and have type `monetary`, `savings` or `card`.
+For this prototype, even `card.balance` is available money, not a credit line.
+The source must belong to the authenticated user. Transfers between different
+own accounts need no beneficiary; third-party destinations need a valid
+existing beneficiary. Account lookup uses the same bounded collection-group
+query and exact path validation as Beneficiaries.
+
+### Atomic balances and idempotency
+
+Calculations use integer cents internally. Existing `balance` fields remain
+numbers in GTQ. Invalid balances, insufficient funds, unsafe totals and totals
+that cannot be persisted without losing cents are rejected. Only `balance`
+and `updatedAt` are updated on the two accounts; no migration is performed.
+
+One Firestore transaction commits both balances, history and the idempotency
+record. All reads and business validations occur before writes. Conflicting
+transactions retry against the current balances, preventing overdrafts.
+Destination Auth validation is outside the callback; the destination path and
+UID must still match inside the transaction. Auth and Firestore cannot be
+validated atomically together.
+
+Internal record: `users/{uid}/transferRequests/{requestId}`:
+
+```json
+{
+  "payload": {
+    "sourceAccountId": "account_001",
+    "destinationAccountNumber": "1000000002",
+    "amountCents": 50000,
+    "description": "Pago personal"
+  },
+  "result": {
+    "success": true,
+    "transferId": "ca335006-d77b-4bb7-ac4a-613b727ff575",
+    "amount": 500,
+    "currency": "GTQ",
+    "status": "completed"
+  },
+  "createdAt": "<server Timestamp>"
+}
+```
+
+Generate one `requestId` per user intention and reuse it for transport retries.
+Normalized destination/description and integer cents define the payload.
+A matching request returns its original result before mutable account/Auth
+validations and is checked again inside the transaction. A different payload
+using the same key is rejected. Do not delete these records if retries must
+remain idempotent; no expiry or cleanup is implemented.
+
+### History examples
+
+All movement document IDs are server-generated UUIDs under each user's
+`transactions` collection. The timestamps below are placeholders for Firestore
+server Timestamp values, not strings stored by the backend.
+
+Between own accounts, one movement under `users/{uid}/transactions/{id}`:
+
+```json
+{
+  "type": "transfer",
+  "status": "completed",
+  "amount": 500,
+  "currency": "GTQ",
+  "description": "Pago personal",
+  "fromAccountId": "account_001",
+  "toAccountId": "account_002",
+  "transferId": "ca335006-d77b-4bb7-ac4a-613b727ff575",
+  "direction": "internal",
+  "createdAt": "<server Timestamp>",
+  "updatedAt": "<server Timestamp>"
+}
+```
+
+For a third party, the sender's movement:
+
+```json
+{
+  "type": "transfer",
+  "status": "completed",
+  "amount": 500,
+  "currency": "GTQ",
+  "description": "Pago personal",
+  "fromAccountId": "account_001",
+  "transferId": "ca335006-d77b-4bb7-ac4a-613b727ff575",
+  "direction": "outgoing",
+  "createdAt": "<server Timestamp>",
+  "updatedAt": "<server Timestamp>"
+}
+```
+
+The recipient's movement under their own `transactions` collection:
+
+```json
+{
+  "type": "transfer",
+  "status": "completed",
+  "amount": 500,
+  "currency": "GTQ",
+  "description": "Pago personal",
+  "toAccountId": "recipient_account_001",
+  "transferId": "ca335006-d77b-4bb7-ac4a-613b727ff575",
+  "direction": "incoming",
+  "createdAt": "<server Timestamp>",
+  "updatedAt": "<server Timestamp>"
+}
+```
+
+No movement exposes another user's account ID or UID. These fields follow the
+approved backend contract; compatibility with the actual Home parser remains
+to be verified in the frontend repository. `direction` and `transferId` are
+additive, and this work does not change Flutter.
+
+### Transfer errors
+
+| Code | Condition / `details.reason` |
+| --- | --- |
+| `unauthenticated` | Missing authenticated identity. |
+| `invalid-argument` | Invalid request, amount, description, IDs or extra fields. |
+| `not-found` | Source/destination unavailable or third-party Auth owner missing/disabled. |
+| `failed-precondition` | Insufficient funds: `INSUFFICIENT_FUNDS`. |
+| `failed-precondition` | Same source and destination: `SAME_ACCOUNT`. |
+| `failed-precondition` | Missing/inconsistent beneficiary: `BENEFICIARY_REQUIRED`. |
+| `failed-precondition` | Same request ID with another payload: `REQUEST_ID_CONFLICT`. |
+| `failed-precondition` | Duplicate number, unexpected/changed destination path or invalid monetary data; no additional reason. |
+| `unavailable` | Temporary SDK error as mapped by the shared callable wrapper. |
+| `internal` | Unexpected failure, including malformed stored idempotency data; sanitized by the wrapper. |
+
+### Preparing and testing transfers
+
+Use fictitious data only. No account or profile is created by `createTransfer`.
+In Firebase Console, manually prepare two enabled Auth users and their
+`users/{uid}` profiles with `firstName` and `lastName`. Create two own accounts
+and a recipient account under `users/{uid}/accounts/{accountId}`, with fields:
+
+```json
+{
+  "accountNumber": "1000000002",
+  "accountNumberMasked": "****0002",
+  "accountType": "savings",
+  "status": "active",
+  "currency": "GTQ",
+  "balance": 1000
+}
+```
+
+Assign each account its own globally unique, stable, non-reusable number.
+Invoke `addBeneficiary` while signed in as the sender before testing third-party
+transfers. Then use the Firebase callable client SDK's `createTransfer`
+operation with the exact request above. Do not send UID, balances or currency.
+Verify both balances, the appropriate movement(s) and the request record from
+the Console. Repeating the same request must not add another debit or movement.
+Do not grant direct client write access to test this operation.
+
+For local verification, run `npm run test:integration` with JDK 21+ in
+`JAVA_HOME` and its `bin` first on `PATH`. The suite seeds isolated demo data,
+uses Auth/Firestore/Functions emulators and includes existing regression tests.
+Console data is not used by emulator tests. No new index is required beyond
+the Beneficiaries `accounts.accountNumber` collection-group index.
+
+This is a controlled, fictitious-money prototype. App Check and per-user rate
+limits remain pending; `maxInstances` is not rate limiting. No fees, credit,
+notifications, external bank integration, PIN/OTP or transfer reversal exists.
+Descriptions appear in both users' history; do not put secrets in them.
+Client access remains subject to existing rules, which are not changed here.
+
+When deployment is explicitly approved, deploy only the new callable:
+
+```sh
+firebase deploy --only functions:createTransfer
+```
+
+This implementation does not execute deployment or modify remote configuration.
+
 ## Beneficiaries
 
 `addBeneficiary` is an authenticated Cloud Function v2 callable. It accepts
