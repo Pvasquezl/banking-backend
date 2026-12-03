@@ -37,7 +37,7 @@ export function authenticatedCallable<Input, Output>(
       const code = typeof error === "object" && error !== null &&
         "code" in error ? error.code : undefined;
       const temporary = TEMPORARY_ERROR_CODES.has(code);
-      logger.error("Device operation failed.", {
+      logger.error("Callable operation failed.", {
         code: temporary ? "unavailable" : "internal",
       });
       throw new HttpsError(

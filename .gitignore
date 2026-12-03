@@ -162,4 +162,6 @@ vite.config.ts.timestamp-*
 .github/skills
 .github/copilot-instructions.md
 docs/specs
+spec
+contracts
 skills-lock.json

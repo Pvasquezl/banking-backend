@@ -87,6 +87,43 @@ mutation responses are returned only after transaction commit. UUIDs are logical
 installation identifiers, not cryptographic device identity. App Check
 enforcement is not enabled by this implementation.
 
+## Beneficiaries
+
+`addBeneficiary` is an authenticated Cloud Function v2 callable. It accepts
+only `{ accountNumber }`, trims surrounding whitespace, and requires exactly
+10 ASCII digits. The account number is searched with an Admin SDK collection
+group query; the account must belong to another enabled Auth user and have one
+unique matching account document under `users/{uid}/accounts/{accountId}`.
+
+Eligible accounts have an `accountNumberMasked` value in the form `****NNNN`,
+an `accountType` of `monetary`, `savings` or `card`, `status: "active"` and
+`currency: "GTQ"`. The owner profile must contain nonblank `firstName` and
+`lastName`. Account and profile documents are prepared manually; this backend
+does not create accounts, profiles or account numbers.
+
+Successful requests return only the masked account number, holder name,
+account type and currency. A beneficiary is stored at
+`users/{requesterUid}/beneficiaries/{accountNumber}`. Repeated requests
+revalidate the destination, preserve `createdAt`, and update descriptive fields
+only when they have changed. Firebase Authentication owner validation happens
+outside the Firestore transaction and cannot be atomic with it.
+
+The collection-group query requires a single-field index with:
+
+- Collection ID: `accounts`
+- Field path: `accountNumber`
+- Query scope: Collection group
+- Index mode: Ascending
+
+If needed, create/enable it in Firebase Console under Firestore Database >
+Indexes > Single-field indexes, for the `accounts` collection group and
+`accountNumber` ascending. This repository does not create or deploy indexes.
+
+This controlled prototype has no App Check enforcement or rate limiting.
+Authenticated callers can search account numbers and confirm eligible accounts;
+anti-enumeration protections must be added before public exposure. The global
+`maxInstances` setting is not a request rate limit.
+
 ### Notifications
 
 The internal
