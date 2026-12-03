@@ -1,5 +1,5 @@
 import {logger} from "firebase-functions";
-import {HttpsError, onCall} from "firebase-functions/v2/https";
+import {CallableOptions, HttpsError, onCall} from "firebase-functions/v2/https";
 import {z} from "zod";
 
 const TEMPORARY_ERROR_CODES = new Set<unknown>([
@@ -11,13 +11,15 @@ const TEMPORARY_ERROR_CODES = new Set<unknown>([
  * Validates callable requests without leaking SDK errors to clients.
  * @param {z.ZodType} schema Request contract.
  * @param {Function} handler Authenticated operation.
+ * @param {CallableOptions} options Per-function runtime options.
  * @return {Function} Callable function.
  */
 export function authenticatedCallable<Input, Output>(
   schema: z.ZodType<Input>,
   handler: (uid: string, input: Input) => Promise<Output>,
+  options?: CallableOptions<unknown>,
 ) {
-  return onCall<unknown>(async (request) => {
+  return onCall<unknown>(options ?? {}, async (request) => {
     if (!request.auth) {
       throw new HttpsError("unauthenticated", "Authentication is required.");
     }

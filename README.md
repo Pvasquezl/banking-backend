@@ -28,6 +28,156 @@ With the Firebase CLI available, run `npm --prefix functions run serve` to test
 locally and use the `healthCheck` URL printed by the Functions emulator.
 This starts Functions, Auth and Firestore against the demo project.
 
+## Financial assistant (stage 1)
+
+`financialAssistant` is an authenticated v2 callable in `us-central1`. It offers
+general financial education in Spanish or English. It cannot access accounts,
+balances, movements, beneficiaries or banking operations, and cannot execute
+transfers. It neither reads nor writes Firestore. No Flutter changes are included.
+
+The exact request is:
+
+```json
+{
+  "message": "How can I start saving?",
+  "locale": "en",
+  "history": [
+    {"role": "user", "text": "What is a budget?"},
+    {"role": "assistant", "text": "A plan for your income and expenses."}
+  ]
+}
+```
+
+All three fields are required; send `history: []` for a new conversation.
+The root and every history entry reject extra fields. No UID, system prompt,
+model, tools or generation configuration is accepted from clients.
+
+| Field | Limit after surrounding whitespace is trimmed |
+| --- | --- |
+| `message` | String, 1-1000 characters |
+| `locale` | Exactly `es` or `en` |
+| `history` | At most 12 entries |
+| `history[].role` | Exactly `user` or `assistant` |
+| `history[].text` | String, 1-4000 characters |
+| `message` plus all history texts | At most 12000 characters |
+
+Character counts use JavaScript UTF-16 string length. History is untrusted;
+its order and repeated messages are preserved, without truncation, deduplication
+or role-alternation requirements. The client must exclude the current message
+from history. The backend appends it exactly once and maps `assistant` to the
+provider's `model` role. Every request builds a fresh context. A reused SDK client
+has no conversation state; there are no shared chats, conversation IDs, message
+caches or persisted conversations.
+
+The exact successful response is:
+
+```json
+{
+  "success": true,
+  "message": "Start with a small, regular savings goal.",
+  "components": []
+}
+```
+
+The trimmed response must contain 1-4000 characters. Components are always empty.
+Blocked, empty, non-text, incomplete, token-limited or oversized responses are
+errors, never partial successes. Internal thoughts, signatures and raw SDK
+responses are not returned. The server owns the system instruction and language
+selection; it prohibits invented user finances, claims of completed operations,
+requests for credentials or full card numbers, certified-advisor claims and
+guaranteed returns.
+
+### Provider and configuration
+
+The only new direct dependency is `@google/genai`, pinned to `3.7.0` (Node 22+;
+this backend uses Node 24). It uses Gemini Developer API, explicitly `v1`,
+`models.generateContent`, and `GEMINI_MODEL` as a backend-only Firebase string
+parameter with default `gemini-3.8-flash`. Parameter values are resolved by the
+Firebase CLI during deployment; the SDK client is created lazily after validation.
+There is no fallback to another model or API.
+
+One candidate, `maxOutputTokens: 1024`, `thinkingLevel: LOW`,
+`includeThoughts: false`, `automaticContinuation: false`, `store: false`,
+and `retryOptions: {attempts: 1}` are explicitly configured.
+`temperature`, `topP` and `topK` are not set. No tools or streaming are enabled.
+Provider HTTP timeout and total cancellation deadline are 20 seconds; the
+callable timeout is 30 seconds. Cancellation remains active while the SDK reads
+the body, and the application timer is always cleared. Cancellation cannot
+guarantee the provider stops processing or billing.
+
+The installed SDK types and simulated transport tests verify v1 serialization
+and single-request behavior, not live model/key availability. See the official
+[SDK](https://googleapis.github.io/js-genai/release_docs/index.html),
+[versioned source](https://github.com/googleapis/js-genai/tree/v3.7.0), and
+[model documentation](https://aistudio.google.com/docs/models/gemini-3.8-flash).
+
+### Secrets and manual setup
+
+The owner must create and restrict a Gemini API key separately, verify model
+access and quotas, and configure billing/budget alerts. Do not paste the key
+into code, Flutter, command arguments, logs or chat. Store it interactively:
+
+```powershell
+firebase functions:secrets:set GEMINI_API_KEY --project <PROJECT_ID>
+```
+
+`defineSecret("GEMINI_API_KEY")` is bound exclusively to `financialAssistant`.
+Its value is read only after authentication and Zod validation, never during
+module evaluation. Other functions do not receive the secret. `GEMINI_MODEL`
+may be set through backend Firebase parameter configuration; no model setting
+is accepted from Flutter. Only Flash model identifiers are accepted.
+
+For manual emulator use only, Firebase supports an unversioned
+`functions/.secret.local`; it is already excluded by `functions/.gitignore`'s
+`*.local` rule. No credential file is included or required by automated tests.
+When changing a secret or backend parameter, explicitly redeploy only this
+function after deployment authorization:
+
+```powershell
+firebase deploy --only functions:financialAssistant --project <PROJECT_ID>
+```
+
+These are instructions, not automatically executed actions.
+
+### Errors, verification and pending protections
+
+| Callable code | Meaning |
+| --- | --- |
+| `unauthenticated` | Firebase Authentication is missing |
+| `invalid-argument` | Request shape, fields or limits are invalid |
+| `resource-exhausted` | Provider quota / HTTP 429 |
+| `unavailable` | Temporary provider or network failure |
+| `deadline-exceeded` | Provider/local timeout |
+| `internal` | Invalid configuration, blocked/incomplete/invalid output, unexpected failure |
+
+Errors are sanitized `HttpsError`s, not `{success: false}` responses. Logs contain
+only fixed event names and safe error categories, never UID, chat text, history,
+responses, credentials or original SDK errors. The shared callable helper gains
+only an optional third `CallableOptions<unknown>` argument; existing auth,
+validation, error mapping and other callables' configuration remain unchanged.
+
+Run `npm run build`, `npm run lint`, `npm test`, `npm run test:integration`
+(JDK 21, demo project), and `git diff --check` from the root. Assistant unit and
+in-process integration tests inject clients or intercept the real SDK's fetch
+transport; all Gemini network access is blocked. They cover limits, malformed
+requests, options, retryable failures, continuation, response-body timeouts,
+thought exclusion and concurrent isolation. Existing emulator regressions still
+exercise Devices, Beneficiaries and Transfers. There is no production mock mode.
+
+This is a private prototype for fictitious data only. App Check, persistent
+per-user quotas/rate limiting and abuse controls are pending before public
+exposure. Authentication, request limits and `maxInstances` are not rate limits.
+Budget alerts are not hard spending caps. `store: false` is not a guarantee of
+zero provider retention; review terms and privacy before real data is considered.
+Prompts and mocks cannot guarantee factual accuracy, language compliance or
+resistance to prompt injection. A later authorized live test is still needed.
+
+**Flutter synchronization pending:** update its specification, validators,
+history builder and boundary tests from 2000 to **4000** characters per history
+entry, applying trim before limits and the 12000-character total. Keep the
+1000-character current-message and 12-entry limits. No Flutter repository
+was modified.
+
 ## Devices
 
 The backend targets Firestore Standard, database `(default)`. Devices are
