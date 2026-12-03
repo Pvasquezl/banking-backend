@@ -282,11 +282,51 @@ the Beneficiaries `accounts.accountNumber` collection-group index.
 
 This is a controlled, fictitious-money prototype. App Check and per-user rate
 limits remain pending; `maxInstances` is not rate limiting. No fees, credit,
-notifications, external bank integration, PIN/OTP or transfer reversal exists.
+external bank integration, PIN/OTP or transfer reversal exists.
 Descriptions appear in both users' history; do not put secrets in them.
 Client access remains subject to existing rules, which are not changed here.
 
-When deployment is explicitly approved, deploy only the new callable:
+### Transfer notifications
+
+After a new transfer between different users commits, `createTransfer` awaits
+one best-effort attempt through `NotificationService.sendToPrimaryDevice`.
+Only the recipient's eligible primary device is targeted. Own transfers,
+rejected transfers and all idempotent replays do not send a notification.
+Missing/inactive/unassociated primary devices or a missing token cause a skip,
+never a fallback to secondary devices. FCM token rejections use the existing
+conditional cleanup without changing device ownership or primary selection.
+
+The notification-only payload is in Spanish, with no `data` fields:
+
+```json
+{
+  "title": "Transferencia recibida",
+  "body": "Has recibido Q250.00 en tu cuenta terminada en 0003."
+}
+```
+
+The amount is formatted from confirmed integer cents with two decimal places;
+the suffix comes from the destination number validated by the transaction.
+No sender name, full account number, balance, description or internal ID is
+included. The amount may be visible on a locked screen, an accepted limitation
+for this fictitious-money prototype.
+
+Only the outcome returned by the transaction attempt that finally commits
+determines notification delivery. No FCM calls or external mutable flags are
+used inside the callback, including on transaction retries. Internal delivery
+metadata is neither returned to clients nor added to the idempotency record.
+Notification failures, skips and unexpected exceptions preserve the original
+successful response and never roll back balances or history.
+
+There are no application-level delivery retries, triggers, queues, outbox,
+notification history or additional collections. A process ending between
+commit and delivery can lose the notification; neither delivery nor exactly
+one FCM display is guaranteed. A replay will not try delivery again, even if a
+previous notification was lost or failed. Automated notification tests inject
+FCM fakes, while emulator callable tests use recipients without push targets;
+no real notification is sent.
+
+When deployment is explicitly approved, update only this callable:
 
 ```sh
 firebase deploy --only functions:createTransfer
@@ -339,8 +379,9 @@ The internal
 selection and checks active state and global ownership in a consistent read.
 
 No notification is sent when the primary reference, active device, association
-or token is absent. There is no secondary-device fallback. Callers must provide
-non-sensitive display text, with no financial information.
+or token is absent. There is no secondary-device fallback. Transfer text is
+limited to the confirmed amount and account suffix approved for this prototype;
+other sensitive financial or personal details are not included.
 
 Only `messaging/invalid-registration-token` and
 `messaging/registration-token-not-registered` trigger token cleanup. Cleanup is
@@ -350,8 +391,8 @@ payload errors preserve tokens. Logs do not include tokens or raw SDK errors.
 
 The service returns an explicit `sent`, `skipped` or `failed` status and logs
 failures without throwing into already committed business operations. This is
-not a delivery-retry queue. Transactions does not yet exist: connecting this
-service after a successful transfer commit remains pending.
+not a delivery-retry queue. `createTransfer` reuses it only after committing a
+new transfer between different users.
 
 ### Security Rules and verification
 

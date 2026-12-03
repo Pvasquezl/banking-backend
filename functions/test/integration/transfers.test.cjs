@@ -4,12 +4,22 @@ const {after, test} = require("node:test");
 const {initializeApp, deleteApp} = require("firebase-admin/app");
 const {getAuth} = require("firebase-admin/auth");
 const {getFirestore, Timestamp} = require("firebase-admin/firestore");
+const {logger} = require("firebase-functions");
 const {
   TransferRepository,
 } = require("../../lib/modules/transfers/repositories/transfer-repository");
 const {
   TransferService,
 } = require("../../lib/modules/transfers/services/transfer-service");
+const {
+  NotificationService,
+} = require("../../lib/modules/notifications/services/notification-service");
+const {
+  DeviceRepository,
+} = require("../../lib/modules/devices/repositories/device-repository");
+const {
+  DeviceService,
+} = require("../../lib/modules/devices/services/device-service");
 
 const projectId = process.env.GCLOUD_PROJECT;
 assert.ok(projectId?.startsWith("demo-"), "Tests require a demo project");
@@ -18,8 +28,12 @@ assert.ok(process.env.FIREBASE_AUTH_EMULATOR_HOST, "Auth emulator is required");
 const app = initializeApp({projectId}, "transfers-integration");
 const db = getFirestore(app);
 const auth = getAuth(app);
+const devices = new DeviceService(new DeviceRepository(db));
 const base = `http://127.0.0.1:5001/${projectId}/us-central1`;
 let numberSequence = 7000000000;
+const noNotifications = {
+  sendToPrimaryDevice: async () => ({status: "skipped", reason: "no-primary-token"}),
+};
 
 after(async () => {
   await db.terminate();
@@ -381,7 +395,7 @@ test("destination identity and eligibility are revalidated after external Auth c
         }
         return owner;
       },
-    });
+    }, noNotifications);
     await assert.rejects(service.createTransfer(f.sender.uid, f.data),
       {code: change === "inactive" ? "not-found" : "failed-precondition"});
     const after = await snapshot(f);
@@ -406,7 +420,7 @@ test("a late Firestore write failure rolls back every transfer write", async () 
       };
       return operation(state);
     });
-  const service = new TransferService(repository, auth);
+  const service = new TransferService(repository, auth, noNotifications);
   await assert.rejects(service.createTransfer(f.sender.uid, f.data),
     {message: "injected post-write failure"});
   assert.deepEqual(await snapshot(f), before);
@@ -432,4 +446,220 @@ test("client writes to balances, movements and transfer requests remain denied",
     });
     assert.equal(response.status, 403);
   }
+});
+
+async function registerDevice(owner, token) {
+  const deviceId = randomUUID();
+  await devices.registerOrCheckDevice(owner.uid, {
+    deviceId,
+    platform: "android",
+    ...(token === undefined ? {} : {fcmToken: token}),
+  });
+  return db.doc(`users/${owner.uid}/devices/${deviceId}`);
+}
+
+function pushService(send, repository = new TransferRepository(db)) {
+  return new TransferService(
+    repository, auth, new NotificationService(devices, {send}),
+  );
+}
+
+test("a confirmed transfer sends only to the recipient primary with the exact notification", async () => {
+  const f = await fixture({sourceBalance: 1000});
+  f.data.amount = 250;
+  await registerDevice(f.recipient, "recipient-primary");
+  await registerDevice(f.recipient, "recipient-secondary");
+  await registerDevice(f.sender, "sender-primary");
+  const messages = [];
+  const service = pushService(async (message) => {
+    const stored = await snapshot(f);
+    assert.equal(stored.source.balance, 750);
+    assert.equal(stored.destination.balance, 260);
+    assert.equal(stored.requests.length, 1);
+    assert.equal(stored.outgoing.length, 1);
+    assert.equal(stored.incoming.length, 1);
+    messages.push(message);
+    return "fake-message-id";
+  });
+  const result = await service.createTransfer(f.sender.uid, f.data);
+  assert.deepEqual(messages, [{
+    token: "recipient-primary",
+    notification: {
+      title: "Transferencia recibida",
+      body: "Has recibido Q250.00 en tu cuenta terminada en " +
+        `${f.destination.accountNumber.slice(-4)}.`,
+    },
+  }]);
+  const stored = await snapshot(f);
+  assert.deepEqual(result, stored.requests[0].result);
+  assert.deepEqual(Object.keys(result).sort(),
+    ["success", "transferId", "amount", "currency", "status"].sort());
+  assert.deepEqual(Object.keys(stored.requests[0]).sort(),
+    ["payload", "result", "createdAt"].sort());
+});
+
+test("own and rejected transfers do not attempt FCM", async () => {
+  for (const own of [true, false]) {
+    const f = await fixture({own, sourceBalance: own ? 100 : 1});
+    await registerDevice(f.recipient, "must-not-send");
+    let attempts = 0;
+    const service = pushService(async () => {
+      attempts++;
+      return "unexpected-message";
+    });
+    if (own) {
+      assert.equal((await service.createTransfer(f.sender.uid, f.data)).success,
+        true);
+    } else {
+      const before = await snapshot(f);
+      await assert.rejects(service.createTransfer(f.sender.uid, f.data),
+        {code: "failed-precondition"});
+      assert.deepEqual(await snapshot(f), before);
+    }
+    assert.equal(attempts, 0);
+  }
+});
+
+test("sequential and concurrent replays never send another notification", async () => {
+  const f = await fixture();
+  await registerDevice(f.recipient, "recipient-primary");
+  const messages = [];
+  const service = pushService(async (message) => {
+    messages.push(message);
+    return "fake-message-id";
+  });
+  const outcomes = await Promise.all([
+    service.createTransfer(f.sender.uid, f.data),
+    service.createTransfer(f.sender.uid, f.data),
+  ]);
+  assert.deepEqual(outcomes[0], outcomes[1]);
+  assert.equal(messages.length, 1);
+  const before = await snapshot(f);
+  assert.deepEqual(await service.createTransfer(f.sender.uid, f.data), outcomes[0]);
+  assert.equal(messages.length, 1);
+  assert.deepEqual(await snapshot(f), before);
+});
+
+test("Firestore internal retries send once, only after the final commit", async () => {
+  const f = await fixture();
+  await registerDevice(f.recipient, "recipient-primary");
+  let attempts = 0;
+  const messages = [];
+  const retryDb = {
+    doc: db.doc.bind(db),
+    collectionGroup: db.collectionGroup.bind(db),
+    runTransaction: (operation) => db.runTransaction(async (transaction) => {
+      attempts++;
+      const outcome = await operation(transaction);
+      assert.equal(messages.length, 0);
+      if (attempts === 1) {
+        throw Object.assign(new Error("injected transaction abort"), {code: 10});
+      }
+      return outcome;
+    }),
+  };
+  const service = pushService(async (message) => {
+    const stored = await snapshot(f);
+    assert.equal(stored.requests.length, 1);
+    assert.equal(stored.source.balance, 87.66);
+    messages.push(message);
+    return "fake-message-id";
+  }, new TransferRepository(retryDb));
+  assert.equal((await service.createTransfer(f.sender.uid, f.data)).success, true);
+  assert.ok(attempts >= 2);
+  assert.equal(messages.length, 1);
+  const stored = await snapshot(f);
+  assert.equal(stored.outgoing.length, 1);
+  assert.equal(stored.incoming.length, 1);
+  assert.equal(stored.destination.balance, 22.34);
+});
+
+test("missing or ineligible primary targets never fall back to secondary tokens", async () => {
+  for (const missing of ["settings", "token", "inactive", "association"]) {
+    const f = await fixture();
+    const primary = await registerDevice(
+      f.recipient, missing === "token" ? undefined : "primary-token",
+    );
+    await registerDevice(f.recipient, "secondary-token");
+    if (missing === "settings") {
+      await db.doc(`users/${f.recipient.uid}/settings/device`).delete();
+    } else if (missing === "inactive") {
+      await primary.update({isActive: false});
+    } else if (missing === "association") {
+      await db.doc(`deviceInstallations/${primary.id}`).delete();
+    }
+    let attempts = 0;
+    const service = pushService(async () => {
+      attempts++;
+      return "unexpected-message";
+    });
+    const result = await service.createTransfer(f.sender.uid, f.data);
+    assert.equal(result.success, true);
+    assert.equal((await snapshot(f)).source.balance, 87.66);
+    assert.equal(attempts, 0);
+  }
+});
+
+test("FCM failures preserve the transfer and reuse conditional token cleanup", async (t) => {
+  t.mock.method(logger, "error", () => {});
+  for (const failure of ["invalid", "temporary", "renewed"]) {
+    const f = await fixture();
+    const primary = await registerDevice(f.recipient, "original-token");
+    await registerDevice(f.recipient, "secondary-token");
+    let attempts = 0;
+    const sentTokens = [];
+    const service = pushService(async (message) => {
+      attempts++;
+      sentTokens.push(message.token);
+      assert.equal(message.token, "original-token");
+      if (failure === "renewed") {
+        await devices.registerOrCheckDevice(f.recipient.uid, {
+          deviceId: primary.id, platform: "android", fcmToken: "renewed-token",
+        });
+      }
+      throw {code: failure === "temporary" ?
+        "messaging/server-unavailable" :
+        "messaging/registration-token-not-registered"};
+    });
+    const result = await service.createTransfer(f.sender.uid, f.data);
+    const stored = await snapshot(f);
+    assert.deepEqual(result, stored.requests[0].result);
+    assert.equal(stored.source.balance, 87.66);
+    assert.equal(stored.destination.balance, 22.34);
+    assert.equal(stored.outgoing.length, 1);
+    assert.equal(stored.incoming.length, 1);
+    const token = (await primary.get()).get("fcmToken");
+    assert.equal(token, failure === "invalid" ? undefined :
+      failure === "renewed" ? "renewed-token" : "original-token");
+    const beforeReplay = await snapshot(f);
+    assert.deepEqual(await service.createTransfer(f.sender.uid, f.data), result);
+    assert.deepEqual(await snapshot(f), beforeReplay);
+    assert.equal(attempts, 1);
+    assert.deepEqual(sentTokens, ["original-token"]);
+  }
+});
+
+test("an unexpected Notifications exception cannot reject the confirmed transfer", async (t) => {
+  const f = await fixture();
+  const log = t.mock.method(logger, "error", () => {});
+  let attempts = 0;
+  const service = new TransferService(new TransferRepository(db), auth, {
+    sendToPrimaryDevice: async () => {
+      attempts++;
+      assert.equal((await snapshot(f)).requests.length, 1);
+      throw new Error("private notification payload");
+    },
+  });
+  const result = await service.createTransfer(f.sender.uid, f.data);
+  const stored = await snapshot(f);
+  assert.deepEqual(result, stored.requests[0].result);
+  assert.equal(stored.source.balance, 87.66);
+  assert.equal(stored.destination.balance, 22.34);
+  assert.equal(stored.outgoing.length, 1);
+  assert.equal(stored.incoming.length, 1);
+  assert.deepEqual(await service.createTransfer(f.sender.uid, f.data), result);
+  assert.deepEqual(await snapshot(f), stored);
+  assert.equal(attempts, 1);
+  assert.equal(log.mock.callCount(), 1);
+  assert.doesNotMatch(JSON.stringify(log.mock.calls), /private notification payload/);
 });

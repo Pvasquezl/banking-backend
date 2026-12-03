@@ -75,8 +75,11 @@ function setup({request = null, state = {}, matches, authError} = {}) {
       return {disabled: false};
     }),
   };
-  const service = new TransferService(repository, auth);
-  return {service, repository, transaction, auth};
+  const notifications = {
+    sendToPrimaryDevice: mock.fn(async () => ({status: "sent"})),
+  };
+  const service = new TransferService(repository, auth, notifications);
+  return {service, repository, transaction, auth, notifications};
 }
 
 test("money conversion preserves valid cents without rounding invalid fractions", () => {
@@ -122,11 +125,12 @@ test("request validation is strict and normalizes only allowed whitespace", () =
 test("completed replay ignores current account, balance and Auth state", async () => {
   const data = input();
   const request = storedRequest(data);
-  const {service, repository, auth} = setup({request});
+  const {service, repository, auth, notifications} = setup({request});
   assert.deepEqual(await service.createTransfer("sender", data), request.result);
   assert.equal(repository.findDestination.mock.callCount(), 0);
   assert.equal(repository.runTransaction.mock.callCount(), 0);
   assert.equal(auth.getUser.mock.callCount(), 0);
+  assert.equal(notifications.sendToPrimaryDevice.mock.callCount(), 0);
 
   for (const changed of [
     {sourceAccountId: "other"}, {destinationAccountNumber: "0000000003"},
@@ -144,19 +148,23 @@ test("completed replay ignores current account, balance and Auth state", async (
 test("transactional replay wins over stale preflight and schedules no writes", async () => {
   const data = input();
   const request = storedRequest(data);
-  const {service, transaction} = setup({state: {request, source: null}});
+  const {service, transaction, notifications} = setup({
+    state: {request, source: null},
+  });
   assert.deepEqual(await service.createTransfer("sender", data), request.result);
   assert.equal(transaction.complete.mock.callCount(), 0);
+  assert.equal(notifications.sendToPrimaryDevice.mock.callCount(), 0);
 });
 
 test("a commit during a failing preflight can still be replayed", async () => {
   const data = input();
   const request = storedRequest(data);
-  const {service, repository} = setup({matches: []});
+  const {service, repository, notifications} = setup({matches: []});
   let reads = 0;
   repository.findRequest = mock.fn(async () => ++reads === 1 ? null : request);
   assert.deepEqual(await service.createTransfer("sender", data), request.result);
   assert.equal(repository.runTransaction.mock.callCount(), 0);
+  assert.equal(notifications.sendToPrimaryDevice.mock.callCount(), 0);
 });
 
 test("source, destination and beneficiary are revalidated before writing", async () => {
@@ -182,9 +190,10 @@ test("source, destination and beneficiary are revalidated before writing", async
       "failed-precondition"],
   ];
   for (const [state, code] of cases) {
-    const {service, transaction} = setup({state});
+    const {service, transaction, notifications} = setup({state});
     await assert.rejects(service.createTransfer("sender", input()), {code});
     assert.equal(transaction.complete.mock.callCount(), 0);
+    assert.equal(notifications.sendToPrimaryDevice.mock.callCount(), 0);
   }
 });
 
@@ -213,6 +222,7 @@ test("same account is rejected and own destinations skip Auth and beneficiaries"
   const result = await transfer.service.createTransfer("sender", input());
   assert.equal(result.success, true);
   assert.equal(transfer.auth.getUser.mock.callCount(), 0);
+  assert.equal(transfer.notifications.sendToPrimaryDevice.mock.callCount(), 0);
   assert.equal(transfer.transaction.complete.mock.callCount(), 1);
   const write = transfer.transaction.complete.mock.calls[0].arguments[0];
   assert.equal(write.sourceBalance, 8.9);
@@ -268,4 +278,118 @@ test("malformed idempotency records fail explicitly without touching accounts", 
   assert.equal(repository.findDestination.mock.callCount(), 0);
   assert.equal(repository.runTransaction.mock.callCount(), 0);
   assert.equal(log.mock.callCount(), 1);
+});
+
+test("a new transfer awaits notification only after the commit and preserves its result", async () => {
+  const {service, repository, transaction, notifications} = setup({
+    state: {source: account(1000)},
+  });
+  const data = {...input(), amount: 250};
+  let committed = false;
+  let resolveSend;
+  let markStarted;
+  const sendCompleted = new Promise((resolve) => { resolveSend = resolve; });
+  const sendStarted = new Promise((resolve) => { markStarted = resolve; });
+  repository.runTransaction = async (_uid, _input, operation) => {
+    const outcome = operation(transaction);
+    assert.equal(notifications.sendToPrimaryDevice.mock.callCount(), 0);
+    committed = true;
+    return outcome;
+  };
+  notifications.sendToPrimaryDevice = mock.fn(async () => {
+    assert.equal(committed, true);
+    markStarted();
+    await sendCompleted;
+    return {status: "sent"};
+  });
+  let settled = false;
+  const pending = service.createTransfer("sender", data).then((result) => {
+    settled = true;
+    return result;
+  });
+  await sendStarted;
+  assert.equal(settled, false);
+  resolveSend();
+  const result = await pending;
+  assert.deepEqual(result, transaction.complete.mock.calls[0].arguments[0].result);
+  assert.deepEqual(notifications.sendToPrimaryDevice.mock.calls[0].arguments, [
+    "recipient",
+    {
+      title: "Transferencia recibida",
+      body: "Has recibido Q250.00 en tu cuenta terminada en 0002.",
+    },
+  ]);
+  assert.equal(notifications.sendToPrimaryDevice.mock.callCount(), 1);
+  assert.deepEqual(Object.keys(result).sort(),
+    ["success", "transferId", "amount", "currency", "status"].sort());
+});
+
+test("notification amounts are formatted from integer cents, including large valid amounts", async () => {
+  for (const [amount, formatted] of [
+    [0.01, "0.01"], [1.1, "1.10"], [250, "250.00"],
+    [90071992547409.9, "90071992547409.90"],
+  ]) {
+    const {service, notifications} = setup({state: {
+      source: account(amount),
+      destinations: [{...destination(), data: account(0)}],
+    }});
+    await service.createTransfer("sender", {...input(), amount});
+    assert.equal(
+      notifications.sendToPrimaryDevice.mock.calls[0].arguments[1].body,
+      `Has recibido Q${formatted} en tu cuenta terminada en 0002.`,
+    );
+  }
+});
+
+test("only the final transaction attempt can request notification", async () => {
+  for (const finalReplay of [false, true]) {
+    const {service, repository, transaction, notifications} = setup();
+    const data = input();
+    repository.runTransaction = async (_uid, _input, operation) => {
+      const discarded = operation(transaction);
+      assert.equal(discarded.kind, "created");
+      assert.equal(notifications.sendToPrimaryDevice.mock.callCount(), 0);
+      return operation({
+        ...transaction,
+        request: finalReplay ? storedRequest(data) : null,
+      });
+    };
+    await service.createTransfer("sender", data);
+    assert.equal(notifications.sendToPrimaryDevice.mock.callCount(),
+      finalReplay ? 0 : 1);
+  }
+});
+
+test("a discarded transaction that never commits cannot send a notification", async () => {
+  const {service, repository, transaction, notifications} = setup();
+  repository.runTransaction = async (_uid, _input, operation) => {
+    operation(transaction);
+    throw new Error("commit failed");
+  };
+  await assert.rejects(service.createTransfer("sender", input()),
+    {message: "commit failed"});
+  assert.equal(notifications.sendToPrimaryDevice.mock.callCount(), 0);
+});
+
+test("notification skips, failures and exceptions cannot change a confirmed transfer", async (t) => {
+  const log = t.mock.method(logger, "error", () => {});
+  for (const outcome of [
+    {status: "skipped", reason: "no-primary-token"},
+    {status: "failed", reason: "invalid-token"},
+    {status: "failed", reason: "delivery-error"},
+    new Error("private notification payload"),
+  ]) {
+    const {service, transaction, notifications} = setup();
+    notifications.sendToPrimaryDevice = mock.fn(async () => {
+      if (outcome instanceof Error) throw outcome;
+      return outcome;
+    });
+    const result = await service.createTransfer("sender", input());
+    assert.equal(transaction.complete.mock.callCount(), 1);
+    assert.deepEqual(result,
+      transaction.complete.mock.calls[0].arguments[0].result);
+    assert.equal(notifications.sendToPrimaryDevice.mock.callCount(), 1);
+  }
+  assert.equal(log.mock.callCount(), 1);
+  assert.doesNotMatch(JSON.stringify(log.mock.calls), /private notification payload/);
 });

@@ -1,10 +1,14 @@
 import {randomUUID} from "node:crypto";
 import {Auth} from "firebase-admin/auth";
+import {logger} from "firebase-functions";
 import {HttpsError} from "firebase-functions/v2/https";
 import {AccountMatch} from "../../../shared/account-lookup";
 import {
   beneficiaryDocumentSchema,
 } from "../../beneficiaries/schemas/beneficiary-schemas";
+import {
+  NotificationService,
+} from "../../notifications/services/notification-service";
 import {fromCents, toCents} from "../money";
 import {TransferRepository} from "../repositories/transfer-repository";
 import {
@@ -14,6 +18,8 @@ import {
 import {
   CreateTransferInput,
   CreateTransferResult,
+  TransferNotification,
+  TransferOutcome,
   TransferPayload,
 } from "../types/transfer-types";
 
@@ -88,10 +94,13 @@ export class TransferService {
   /**
    * @param {TransferRepository} repository Transfer persistence.
    * @param {Auth} auth Admin Authentication lookup.
+   * @param {NotificationService} notifications Primary-device push delivery.
    */
   constructor(
     private readonly repository: TransferRepository,
     private readonly auth: Pick<Auth, "getUser">,
+    private readonly notifications:
+      Pick<NotificationService, "sendToPrimaryDevice">,
   ) {}
 
   /**
@@ -143,56 +152,90 @@ export class TransferService {
       currency: "GTQ",
       status: "completed",
     };
-    return this.repository.runTransaction(uid, input, (state) => {
-      if (state.request !== null) {
-        return replay(state.request, payload);
-      }
-      const destination = uniqueDestination(state.destinations);
-      if (destination.path !== verifiedDestination.path ||
+    const outcome = await this.repository.runTransaction<TransferOutcome>(
+      uid, input, (state) => {
+        if (state.request !== null) {
+          return {kind: "replay", result: replay(state.request, payload)};
+        }
+        const destination = uniqueDestination(state.destinations);
+        if (destination.path !== verifiedDestination.path ||
         destination.ownerUid !== verifiedDestination.ownerUid) {
-        throw new HttpsError(
-          "failed-precondition", "Account data is inconsistent.",
-        );
-      }
-      const sourcePath = `users/${uid}/accounts/${input.sourceAccountId}`;
-      if (destination.path === sourcePath) {
-        throw new HttpsError(
-          "failed-precondition", "Source and destination must differ.",
-          {reason: "SAME_ACCOUNT"},
-        );
-      }
-      const sourceCents = accountBalance(state.source);
-      const destinationCents = accountBalance(destination.data);
-      if (destination.ownerUid !== uid) {
-        const beneficiary = beneficiaryDocumentSchema.safeParse(
-          state.beneficiary,
-        );
-        if (!beneficiary.success ||
+          throw new HttpsError(
+            "failed-precondition", "Account data is inconsistent.",
+          );
+        }
+        const sourcePath = `users/${uid}/accounts/${input.sourceAccountId}`;
+        if (destination.path === sourcePath) {
+          throw new HttpsError(
+            "failed-precondition", "Source and destination must differ.",
+            {reason: "SAME_ACCOUNT"},
+          );
+        }
+        const sourceCents = accountBalance(state.source);
+        const destinationCents = accountBalance(destination.data);
+        if (destination.ownerUid !== uid) {
+          const beneficiary = beneficiaryDocumentSchema.safeParse(
+            state.beneficiary,
+          );
+          if (!beneficiary.success ||
           beneficiary.data.accountNumber !== input.destinationAccountNumber ||
           beneficiary.data.accountNumberMasked !==
             `****${input.destinationAccountNumber.slice(-4)}`) {
+            throw new HttpsError(
+              "failed-precondition", "A valid beneficiary is required.",
+              {reason: "BENEFICIARY_REQUIRED"},
+            );
+          }
+        }
+        if (sourceCents < amountCents) {
           throw new HttpsError(
-            "failed-precondition", "A valid beneficiary is required.",
-            {reason: "BENEFICIARY_REQUIRED"},
+            "failed-precondition", "Insufficient funds.",
+            {reason: "INSUFFICIENT_FUNDS"},
           );
         }
-      }
-      if (sourceCents < amountCents) {
-        throw new HttpsError(
-          "failed-precondition", "Insufficient funds.",
-          {reason: "INSUFFICIENT_FUNDS"},
-        );
-      }
-      const sourceBalance = fromCents(sourceCents - amountCents);
-      const destinationBalance = fromCents(destinationCents + amountCents);
-      if (sourceBalance === null || destinationBalance === null) {
-        throw new HttpsError("failed-precondition", "Invalid monetary data.");
-      }
-      state.complete({
-        destination, sourceBalance, destinationBalance, payload, result,
+        const sourceBalance = fromCents(sourceCents - amountCents);
+        const destinationBalance = fromCents(destinationCents + amountCents);
+        if (sourceBalance === null || destinationBalance === null) {
+          throw new HttpsError("failed-precondition", "Invalid monetary data.");
+        }
+        state.complete({
+          destination, sourceBalance, destinationBalance, payload, result,
+        });
+        return {
+          kind: "created",
+          result,
+          notification: destination.ownerUid === uid ? null : {
+            recipientUid: destination.ownerUid,
+            amountCents,
+            lastFour: input.destinationAccountNumber.slice(-4),
+          },
+        };
       });
-      return result;
-    });
+    if (outcome.kind === "created" && outcome.notification) {
+      await this.notifyRecipient(outcome.notification);
+    }
+    return outcome.result;
+  }
+
+  /**
+   * Awaits best-effort delivery without changing a committed transfer result.
+   * @param {TransferNotification} notification Confirmed transaction metadata.
+   */
+  private async notifyRecipient(
+    notification: TransferNotification,
+  ): Promise<void> {
+    try {
+      const {recipientUid, amountCents, lastFour} = notification;
+      const whole = Math.floor(amountCents / 100);
+      const fraction = String(amountCents % 100).padStart(2, "0");
+      await this.notifications.sendToPrimaryDevice(recipientUid, {
+        title: "Transferencia recibida",
+        body: `Has recibido Q${whole}.${fraction} en tu cuenta ` +
+          `terminada en ${lastFour}.`,
+      });
+    } catch {
+      logger.error("Transfer notification delivery failed.");
+    }
   }
 
   /**
